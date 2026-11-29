@@ -1,0 +1,31 @@
+# Canary stack: one service following the fault-injection contract, Redis
+# behind Toxiproxy. Build binaries first with `make build S=canary`.
+name: gwt-canary
+
+services:
+  redis:
+    image: mirror.gcr.io/library/redis:7-alpine
+
+  toxiproxy:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/toxiproxy-server}
+    command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
+    volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
+    ports: ["18474:8474"]
+    depends_on: [redis]
+
+  canary:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/canary}
+    environment:
+      CANARY_REDIS_ADDR: toxiproxy:16379
+      CANARY_API_TOKEN_FILE: /run/secrets/api_token
+      CANARY_LOG_LEVEL: info
+    volumes: ["./secrets/api_token:/run/secrets/api_token:ro"]
+    ports: ["18080:8080", "19090:9090"]
+    stop_grace_period: 30s
+    depends_on: [toxiproxy]

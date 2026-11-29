@@ -18,13 +18,25 @@ Those findings become issues on the main repo.
 
 ## Layout
 
-Nothing is implemented yet. The planned layout is:
-
 ```text
-scenarios/<name>/README.md   scenario spec: use case, services, checks, expectations
-scenarios/<name>/...         the services an agent built for the latest run
-harness/                     shared tooling to start stacks, inject faults, and record results
-runs/<date>-<name>.md        findings from each run
+harness/                     shared tooling: compose, toxiproxy, load, probes, logs, reports, common checks
+harness/README.md            the fault-injection contract every scenario service follows
+scenarios/canary/            a minimal service that follows the contract; the harness's own e2e test
+scenarios/<name>/            one scenario: cmd/<service>/, docker-compose.yml, checks/
+runs/<date>-<name>.md        the report of each run
+```
+
+The scenario specs live on the project's Notion Tests page until they are copied into each scenario's README.
+
+## Running
+
+Requirements: Go 1.26, Docker with Compose v2, Linux/amd64 (binaries are built on the host).
+
+```bash
+make build S=canary     # build binaries and toxiproxy
+make check S=canary     # run every check and write runs/<date>-canary.md
+make check S=canary RUN='TestCommon/C5'
+make down S=canary
 ```
 
 ## License
