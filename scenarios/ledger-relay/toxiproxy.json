@@ -1,0 +1,6 @@
+[
+  {"name": "pg-ledger", "listen": "0.0.0.0:15432", "upstream": "postgres:5432", "enabled": true},
+  {"name": "pg-totals", "listen": "0.0.0.0:15433", "upstream": "postgres:5432", "enabled": true},
+  {"name": "nats-relay", "listen": "0.0.0.0:14222", "upstream": "nats:4222", "enabled": true},
+  {"name": "nats-consumer", "listen": "0.0.0.0:14223", "upstream": "nats:4222", "enabled": true}
+]
