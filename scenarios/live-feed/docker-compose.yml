@@ -1,0 +1,107 @@
+# Live Feed stack: feed-publisher on Postgres + Redis, two feed-gateway
+# replicas behind nginx, every backing piece behind Toxiproxy.
+# Build binaries first with `make build S=live-feed`.
+#
+# Fixed addresses on purpose: checks connect to nginx and the gateways by
+# container IP, so tens of thousands of streams do not go through
+# docker-proxy (one process, capped at 20,000 open files in the sandbox).
+name: gwt-live-feed
+
+networks:
+  feed:
+    ipam:
+      config: [{subnet: 172.29.0.0/24}]
+
+x-gateway: &gateway
+  build:
+    context: .
+    dockerfile: ../../harness/images/service.Dockerfile
+    args: {BIN: bin/feed-gateway}
+  stop_grace_period: 30s
+  depends_on: [toxiproxy]
+  volumes: ["./secrets/redis_password:/run/secrets/redis_password:ro"]
+
+services:
+  postgres:
+    image: mirror.gcr.io/library/postgres:16-alpine
+    environment:
+      POSTGRES_USER: feed
+      POSTGRES_DB: feed
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    volumes:
+      - ./secrets/postgres_password:/run/secrets/postgres_password:ro
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "feed", "-d", "feed"]
+      interval: 1s
+      retries: 30
+    networks: [feed]
+
+  redis:
+    image: mirror.gcr.io/library/redis:7-alpine
+    command: ["redis-server", "--requirepass", "redis-pw-7c41e2b9", "--save", "", "--appendonly", "no", "--maxclients", "1000"]
+    networks: [feed]
+
+  toxiproxy:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/toxiproxy-server}
+    command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
+    volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
+    ports: ["18474:8474"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_started}
+    networks: [feed]
+
+  publisher:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/feed-publisher}
+    environment:
+      PUBLISHER_DATABASE_URL_FILE: /run/secrets/database_url
+      PUBLISHER_REDIS_ADDR: toxiproxy:16379
+      PUBLISHER_REDIS_PASSWORD_FILE: /run/secrets/redis_password
+      PUBLISHER_TOKENS_FILE: /run/secrets/publisher_tokens
+      PUBLISHER_LOG_LEVEL: info
+    volumes:
+      - ./secrets/database_url:/run/secrets/database_url:ro
+      - ./secrets/redis_password:/run/secrets/redis_password:ro
+      - ./secrets/publisher_tokens:/run/secrets/publisher_tokens:ro
+    ports: ["18081:8080", "19091:9090"]
+    stop_grace_period: 30s
+    depends_on: [toxiproxy]
+    networks:
+      feed: {ipv4_address: 172.29.0.11}
+
+  gateway-1:
+    <<: *gateway
+    environment:
+      GATEWAY_REPLICA_ID: gateway-1
+      GATEWAY_REDIS_ADDR: toxiproxy:16380
+      GATEWAY_REDIS_PASSWORD_FILE: /run/secrets/redis_password
+      GATEWAY_LOG_LEVEL: info
+    ports: ["18082:8080", "19092:9090"]
+    networks:
+      feed: {ipv4_address: 172.29.0.21}
+
+  gateway-2:
+    <<: *gateway
+    environment:
+      GATEWAY_REPLICA_ID: gateway-2
+      GATEWAY_REDIS_ADDR: toxiproxy:16380
+      GATEWAY_REDIS_PASSWORD_FILE: /run/secrets/redis_password
+      GATEWAY_LOG_LEVEL: info
+    ports: ["18083:8080", "19093:9090"]
+    networks:
+      feed: {ipv4_address: 172.29.0.22}
+
+  lb:
+    image: mirror.gcr.io/library/nginx:1.27-alpine
+    volumes: ["./nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["18080:80"]
+    depends_on: [gateway-1, gateway-2]
+    networks:
+      feed: {ipv4_address: 172.29.0.10}
