@@ -10,8 +10,6 @@ coverage.txt
 *.prof
 
 # Go workspace
-go.work
-go.work.sum
 vendor/
 
 # Local environment
@@ -24,3 +22,7 @@ vendor/
 .vscode/
 *.swp
 .DS_Store
+
+# Harness
+scenarios/*/bin/
+scenarios/*/.override.*.yml
