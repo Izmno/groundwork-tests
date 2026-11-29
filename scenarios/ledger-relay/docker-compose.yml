@@ -1,0 +1,106 @@
+# Ledger Relay stack: ledger-api, two relay replicas and totals-consumer,
+# with Postgres (ledger and totals databases) and NATS JetStream behind
+# Toxiproxy. ledger-combined (api + relay in one binary, check L4) is in the
+# "combined" profile and only starts when named. Build binaries first with
+# `make build S=ledger-relay`.
+name: gwt-ledger-relay
+
+x-service: &service
+  stop_grace_period: 30s
+  depends_on:
+    toxiproxy: {condition: service_started}
+    postgres: {condition: service_healthy}
+    nats: {condition: service_started}
+
+services:
+  postgres:
+    image: mirror.gcr.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres-admin
+    command: ["postgres", "-c", "max_connections=300", "-c", "synchronous_commit=off", "-c", "fsync=off"]
+    volumes: ["./initdb:/docker-entrypoint-initdb.d:ro"]
+    ports: ["15432:5432"] # direct, for the checks' invariant queries
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "totals"]
+      interval: 1s
+      retries: 60
+
+  nats:
+    image: mirror.gcr.io/library/nats:2.11-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222", "--auth", "nats-tok-e8a1c3f09d"]
+    ports: ["18222:8222"]
+
+  toxiproxy:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/toxiproxy-server}
+    command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
+    volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
+    ports: ["18474:8474"]
+    depends_on: [postgres, nats]
+
+  ledger-api:
+    <<: *service
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/ledger-api}
+    environment:
+      LEDGER_DB_DSN_FILE: /run/secrets/ledger_dsn
+      LEDGER_LOG_LEVEL: info
+    volumes: ["./secrets/ledger_dsn:/run/secrets/ledger_dsn:ro"]
+    ports: ["18080:8080", "19090:9090"]
+
+  relay-1: &relay
+    <<: *service
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/ledger-relay}
+    environment:
+      RELAY_DB_DSN_FILE: /run/secrets/ledger_dsn
+      RELAY_BROKERS: toxiproxy:14222
+      RELAY_BROKER_TOKEN_FILE: /run/secrets/nats_token
+      RELAY_LOG_LEVEL: info
+    volumes:
+      - ./secrets/ledger_dsn:/run/secrets/ledger_dsn:ro
+      - ./secrets/nats_token:/run/secrets/nats_token:ro
+    ports: ["19091:9090"]
+
+  relay-2:
+    <<: *relay
+    ports: ["19092:9090"]
+
+  totals-consumer:
+    <<: *service
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/totals-consumer}
+    environment:
+      TOTALS_DB_DSN_FILE: /run/secrets/totals_dsn
+      TOTALS_BROKERS: toxiproxy:14223
+      TOTALS_BROKER_TOKEN_FILE: /run/secrets/nats_token
+      TOTALS_LOG_LEVEL: info
+    volumes:
+      - ./secrets/totals_dsn:/run/secrets/totals_dsn:ro
+      - ./secrets/nats_token:/run/secrets/nats_token:ro
+    ports: ["18081:8080", "19093:9090"]
+
+  ledger-combined:
+    <<: *service
+    profiles: [combined]
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/ledger-combined}
+    environment:
+      LEDGER_DB_DSN_FILE: /run/secrets/ledger_dsn
+      LEDGER_RELAY_BROKERS: toxiproxy:14222
+      LEDGER_RELAY_BROKER_TOKEN_FILE: /run/secrets/nats_token
+      LEDGER_LOG_LEVEL: info
+    volumes:
+      - ./secrets/ledger_dsn:/run/secrets/ledger_dsn:ro
+      - ./secrets/nats_token:/run/secrets/nats_token:ro
+    ports: ["18082:8080", "19094:9090"]
