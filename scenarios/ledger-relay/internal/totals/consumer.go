@@ -1,6 +1,5 @@
-// Package totals keeps per-merchant daily totals from ledger events. Events
-// are applied in batches inside one transaction and acked only after the
-// commit; event ids are deduplicated so redelivery is harmless.
+// Package totals applies ledger events to per-merchant daily totals,
+// exactly once per event id, and serves the totals.
 package totals
 
 import (
@@ -10,243 +9,235 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/Izmno/groundwork-tests/scenarios/ledger-relay/internal/events"
 	"github.com/Izmno/groundwork-tests/scenarios/ledger-relay/internal/platform"
 )
 
-// Config is the consumer loop configuration (TOTALS_*).
-type Config struct {
-	platform.Broker `env:",inline"`
-
-	Durable      string        `default:"totals" desc:"Durable JetStream consumer name"`
-	FetchBatch   int           `default:"100" desc:"Messages per fetch; also the consumer's max ack pending, which keeps per-card order across redeliveries"`
-	FetchWait    time.Duration `default:"1s" desc:"Longest wait for a fetch to fill"`
-	AckWait      time.Duration `default:"10s" desc:"Broker redelivers a message not acked within this time"`
-	ApplyTimeout time.Duration `default:"5s" desc:"Bound on one database transaction"`
-	BackoffMin   time.Duration `default:"100ms" desc:"First retry wait after a failed apply"`
-	BackoffMax   time.Duration `default:"5s" desc:"Longest retry wait after failed applies"`
+// Settings is the consumer part of the config.
+type Settings struct {
+	Durable      string        `default:"totals" desc:"JetStream durable consumer name"`
+	AckWait      time.Duration `default:"30s" desc:"Redelivery delay for an unacknowledged event"`
+	FetchBatch   int           `default:"100" desc:"Events fetched at once (also the max ack pending, which keeps redeliveries in order)"`
+	ApplyTimeout time.Duration `default:"2s" desc:"Timeout for applying one event to the database"`
+	BackoffMax   time.Duration `default:"5s" desc:"Longest pause between attempts to apply an event while the database fails"`
 }
 
-// Stats are exposed on the admin port.
-type Stats struct {
-	Fetched, Applied, Duplicates, Violations, ApplyAttempts, ApplyFailures, Acked atomic.Int64
-}
-
-// Consumer is the loop. Run it with app.RunFunc.
+// Consumer is the JetStream consumer loop, run with app.RunFunc.
 type Consumer struct {
-	Cfg    Config
-	Pool   func() *pgxpool.Pool
+	S      Settings
+	DB     *pgxpool.Pool
 	JS     jetstream.JetStream
 	Logger *slog.Logger
-	Stats  Stats
 
-	state *platform.StateLogger
+	attempts, acked, applied, duplicates, violations atomic.Int64
 }
 
-// Failing reports whether applying is currently failing.
-func (c *Consumer) Failing() bool { return c.state != nil && c.state.Failing() }
-
-// Run fetches and applies until ctx is canceled. While the database is
-// failing it keeps retrying the same batch (with backoff) and tells the
-// broker the batch is still in progress, so nothing is acked or skipped.
+// Run consumes until ctx is canceled. Events are applied one at a time in
+// delivery order; an event that cannot be applied is retried with backoff
+// (consumption pauses) and is never acked before it is applied.
 func (c *Consumer) Run(ctx context.Context) error {
-	c.state = platform.NewStateLogger(c.Logger, "totals apply failing", "totals apply succeeding again")
-	brokerState := platform.NewStateLogger(c.Logger, "totals fetch failing", "totals fetch succeeding again")
+	flapNATS := platform.NewFlapper(c.Logger, "totals consumer setup failing", "totals consumer setup succeeding again")
+	bo := platform.Backoff{Min: 250 * time.Millisecond, Max: c.S.BackoffMax}
 	var cons jetstream.Consumer
-	err := platform.Retry(ctx, c.Cfg.BackoffMin, c.Cfg.BackoffMax, func(ctx context.Context) error {
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		if _, err := c.JS.CreateOrUpdateStream(cctx, platform.StreamConfig(c.Cfg.Broker)); err != nil {
-			return fmt.Errorf("ensure stream: %w", err)
-		}
+	for cons == nil {
 		var err error
-		cons, err = c.JS.CreateOrUpdateConsumer(cctx, c.Cfg.Stream, jetstream.ConsumerConfig{
-			Durable:       c.Cfg.Durable,
-			AckPolicy:     jetstream.AckExplicitPolicy,
-			AckWait:       c.Cfg.AckWait,
-			MaxAckPending: c.Cfg.FetchBatch,
-			MaxDeliver:    -1,
-			DeliverPolicy: jetstream.DeliverAllPolicy,
-		})
-		return err
-	}, brokerState)
-	if err != nil {
+		cons, err = c.setup(ctx)
 		if ctx.Err() != nil {
 			return nil
 		}
-		return err
-	}
-	b := platform.Backoff{Min: c.Cfg.BackoffMin, Max: c.Cfg.BackoffMax}
-	for ctx.Err() == nil {
-		batch, err := cons.Fetch(c.Cfg.FetchBatch, jetstream.FetchMaxWait(c.Cfg.FetchWait))
 		if err != nil {
-			brokerState.Failed(err)
-			platform.Sleep(ctx, b.Next())
+			flapNATS.Fail(err)
+			platform.Sleep(ctx, bo.Next())
+			cons = nil
+		}
+	}
+	flapNATS.OK()
+	bo.Reset()
+
+	flapDB := platform.NewFlapper(c.Logger, "totals apply failing", "totals apply succeeding again")
+	for ctx.Err() == nil {
+		batch, err := cons.Fetch(c.S.FetchBatch, jetstream.FetchMaxWait(time.Second))
+		if err != nil {
+			flapNATS.Fail(fmt.Errorf("fetch: %w", err))
+			platform.Sleep(ctx, bo.Next())
 			continue
 		}
-		var msgs []jetstream.Msg
-		for m := range batch.Messages() {
-			msgs = append(msgs, m)
-		}
-		if err := batch.Error(); err != nil && !errors.Is(err, context.DeadlineExceeded) && len(msgs) == 0 {
-			brokerState.Failed(err)
-			platform.Sleep(ctx, b.Next())
-			continue
-		}
-		brokerState.OK()
-		b.Reset()
-		if len(msgs) == 0 {
-			continue
-		}
-		c.Stats.Fetched.Add(int64(len(msgs)))
-		if err := c.applyUntilDone(ctx, msgs); err != nil {
-			// Shutdown while the database was failing: the batch was not
-			// acked and the broker will redeliver it to the next instance.
-			c.Logger.Warn("totals: stopping with an unapplied batch; it will be redelivered", "messages", len(msgs))
-			return nil
-		}
-		for _, m := range msgs {
-			if err := m.Ack(); err == nil {
-				c.Stats.Acked.Add(1)
+		for msg := range batch.Messages() {
+			if ctx.Err() != nil {
+				break // leave the rest unacked; they are redelivered in order
+			}
+			if !c.handle(ctx, msg, flapDB) {
+				break
 			}
 		}
+		if err := batch.Error(); err != nil && !errors.Is(err, nats.ErrTimeout) && ctx.Err() == nil {
+			flapNATS.Fail(fmt.Errorf("fetch: %w", err))
+			platform.Sleep(ctx, bo.Next())
+			continue
+		}
+		flapNATS.OK()
+		bo.Reset()
 	}
 	return nil
 }
 
-func (c *Consumer) applyUntilDone(ctx context.Context, msgs []jetstream.Msg) error {
-	b := platform.Backoff{Min: c.Cfg.BackoffMin, Max: c.Cfg.BackoffMax}
-	lastProgress := time.Now()
+func (c *Consumer) setup(ctx context.Context) (jetstream.Consumer, error) {
+	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := c.JS.CreateOrUpdateStream(sctx, jetstream.StreamConfig{
+		Name: events.Stream, Subjects: []string{events.Subjects}, Storage: jetstream.FileStorage, MaxAge: 7 * 24 * time.Hour,
+	}); err != nil {
+		return nil, fmt.Errorf("ensure stream: %w", err)
+	}
+	return c.JS.CreateOrUpdateConsumer(sctx, events.Stream, jetstream.ConsumerConfig{
+		Durable:       c.S.Durable,
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		AckWait:       c.S.AckWait,
+		MaxAckPending: c.S.FetchBatch,
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+		FilterSubject: events.Subjects,
+	})
+}
+
+// handle applies one message, retrying while the database fails. It
+// returns false when it gave up because of shutdown.
+func (c *Consumer) handle(ctx context.Context, msg jetstream.Msg, flap *platform.Flapper) bool {
+	var env events.Envelope
+	if err := json.Unmarshal(msg.Data(), &env); err != nil {
+		c.Logger.Error("dropping malformed event", "subject", msg.Subject(), "err", err.Error())
+		_ = msg.Term()
+		return true
+	}
+	var p events.Payload
+	if err := json.Unmarshal(env.Payload, &p); err != nil {
+		c.Logger.Error("dropping event with malformed payload", "event_id", env.EventID, "err", err.Error())
+		_ = msg.Term()
+		return true
+	}
+	bo := platform.Backoff{Min: 500 * time.Millisecond, Max: c.S.BackoffMax}
 	for {
-		c.Stats.ApplyAttempts.Add(1)
-		err := c.apply(ctx, msgs)
+		c.attempts.Add(1)
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.S.ApplyTimeout)
+		err := c.apply(actx, env, p)
+		cancel()
 		if err == nil {
-			c.state.OK()
-			return nil
+			flap.OK()
+			_ = msg.Ack()
+			c.acked.Add(1)
+			return true
 		}
-		c.Stats.ApplyFailures.Add(1)
-		c.state.Failed(err)
-		if time.Since(lastProgress) > c.Cfg.AckWait/3 {
-			for _, m := range msgs {
-				_ = m.InProgress()
-			}
-			lastProgress = time.Now()
-		}
-		if !platform.Sleep(ctx, b.Next()) {
-			return ctx.Err()
+		flap.Fail(err)
+		_ = msg.InProgress() // keep the event from being redelivered while we retry
+		if !platform.Sleep(ctx, bo.Next()) {
+			return false
 		}
 	}
 }
 
-type event struct {
-	EventID    string `json:"event_id"`
-	Type       string `json:"type"`
-	CardID     string `json:"card_id"`
-	MerchantID string `json:"merchant_id"`
-	Amount     int64  `json:"amount"`
-	Day        string `json:"day"`
-}
-
-func (c *Consumer) apply(ctx context.Context, msgs []jetstream.Msg) error {
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.Cfg.ApplyTimeout)
-	defer cancel()
-	tx, err := c.Pool().Begin(actx)
+func (c *Consumer) apply(ctx context.Context, env events.Envelope, p events.Payload) error {
+	tx, err := c.DB.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(context.WithoutCancel(actx)) //nolint:errcheck
-	var applied, dups, viol int64
-	for _, m := range msgs {
-		var ev event
-		if err := json.Unmarshal(m.Data(), &ev); err != nil {
-			// A poison message cannot be fixed by retrying; record and skip.
-			c.Logger.Error("totals: undecodable event skipped", "subject", m.Subject(), "err", err)
-			continue
-		}
-		outboxID, _ := strconv.ParseInt(m.Headers().Get("Outbox-Id"), 10, 64)
-		var inserted bool
-		if err := tx.QueryRow(actx, `
-			INSERT INTO processed_events (event_id, card_id, outbox_id) VALUES ($1, $2, $3)
-			ON CONFLICT (event_id) DO UPDATE SET deliveries = processed_events.deliveries + 1
-			RETURNING xmax = 0`, ev.EventID, ev.CardID, outboxID).Scan(&inserted); err != nil {
-			return err
-		}
-		if !inserted {
-			dups++
-			continue
-		}
-		var prev *int64
-		if err := tx.QueryRow(actx, `
-			WITH prev AS (SELECT last_outbox_id FROM card_progress WHERE card_id = $1)
-			INSERT INTO card_progress (card_id, last_outbox_id) VALUES ($1, $2)
-			ON CONFLICT (card_id) DO UPDATE SET last_outbox_id = GREATEST(card_progress.last_outbox_id, EXCLUDED.last_outbox_id)
-			RETURNING (SELECT last_outbox_id FROM prev)`, ev.CardID, outboxID).Scan(&prev); err != nil {
-			return err
-		}
-		if prev != nil && *prev > outboxID {
-			viol++
-			if _, err := tx.Exec(actx, `INSERT INTO order_violations (card_id, outbox_id, after_outbox_id) VALUES ($1, $2, $3)`, ev.CardID, outboxID, *prev); err != nil {
-				return err
-			}
-		}
-		charged, refunded, nc, nr := ev.Amount, int64(0), 1, 0
-		if ev.Type == "card.refunded" {
-			charged, refunded, nc, nr = 0, ev.Amount, 0, 1
-		}
-		if _, err := tx.Exec(actx, `
-			INSERT INTO merchant_daily_totals (merchant_id, day, charged, refunded, charges, refunds)
-			VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT (merchant_id, day) DO UPDATE SET
-			  charged = merchant_daily_totals.charged + EXCLUDED.charged,
-			  refunded = merchant_daily_totals.refunded + EXCLUDED.refunded,
-			  charges = merchant_daily_totals.charges + EXCLUDED.charges,
-			  refunds = merchant_daily_totals.refunds + EXCLUDED.refunds`,
-			ev.MerchantID, ev.Day, charged, refunded, nc, nr); err != nil {
-			return err
-		}
-		applied++
-	}
-	if err := tx.Commit(actx); err != nil {
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	var deliveries int
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO processed_events (event_id, card_id, outbox_id) VALUES ($1, $2, $3)
+		ON CONFLICT (event_id) DO UPDATE SET deliveries = processed_events.deliveries + 1
+		RETURNING deliveries`, env.EventID, env.CardID, env.OutboxID).Scan(&deliveries); err != nil {
 		return err
 	}
-	c.Stats.Applied.Add(applied)
-	c.Stats.Duplicates.Add(dups)
-	c.Stats.Violations.Add(viol)
+	if deliveries > 1 {
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		c.duplicates.Add(1)
+		return nil
+	}
+	var last int64
+	err = tx.QueryRow(ctx, `SELECT last_outbox_id FROM card_progress WHERE card_id = $1 FOR UPDATE`, env.CardID).Scan(&last)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+	case err != nil:
+		return err
+	case env.OutboxID < last:
+		c.violations.Add(1)
+		if _, err := tx.Exec(ctx, `INSERT INTO order_violations (card_id, outbox_id, after_outbox_id) VALUES ($1, $2, $3)`, env.CardID, env.OutboxID, last); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO card_progress (card_id, last_outbox_id) VALUES ($1, $2)
+		ON CONFLICT (card_id) DO UPDATE SET last_outbox_id = GREATEST(card_progress.last_outbox_id, EXCLUDED.last_outbox_id)`,
+		env.CardID, env.OutboxID); err != nil {
+		return err
+	}
+	var charged, refunded, charges, refunds int64
+	switch env.Type {
+	case events.Charged:
+		charged, charges = p.Amount, 1
+	case events.Refunded:
+		refunded, refunds = p.Amount, 1
+	default:
+		c.Logger.Warn("unknown event type, recorded as processed", "type", env.Type, "event_id", env.EventID)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO merchant_daily_totals (merchant_id, day, charged, refunded, charges, refunds) VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (merchant_id, day) DO UPDATE SET
+		  charged = merchant_daily_totals.charged + EXCLUDED.charged,
+		  refunded = merchant_daily_totals.refunded + EXCLUDED.refunded,
+		  charges = merchant_daily_totals.charges + EXCLUDED.charges,
+		  refunds = merchant_daily_totals.refunds + EXCLUDED.refunds`,
+		p.MerchantID, p.Day, charged, refunded, charges, refunds); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	c.applied.Add(1)
 	return nil
 }
 
-// TotalsHandler serves GET /merchants/{id}/totals?date=YYYY-MM-DD.
-func TotalsHandler(pool func() *pgxpool.Pool, logger *slog.Logger) http.Handler {
+// Stats serves GET /stats.
+func (c *Consumer) Stats(w http.ResponseWriter, _ *http.Request) {
+	platform.JSON(w, http.StatusOK, map[string]int64{
+		"apply_attempts": c.attempts.Load(), "acked": c.acked.Load(), "applied": c.applied.Load(),
+		"duplicates": c.duplicates.Load(), "order_violations": c.violations.Load(),
+	})
+}
+
+// Handler serves GET /merchants/{id}/totals?date=YYYY-MM-DD (default today, UTC).
+func Handler(db *pgxpool.Pool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /merchants/{id}/totals", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
 		day := r.URL.Query().Get("date")
 		if day == "" {
 			day = time.Now().UTC().Format(time.DateOnly)
 		}
 		if _, err := time.Parse(time.DateOnly, day); err != nil {
-			http.Error(w, `{"error":"date must be YYYY-MM-DD"}`, http.StatusBadRequest)
+			platform.JSON(w, http.StatusBadRequest, map[string]string{"error": "date must be YYYY-MM-DD"})
 			return
 		}
 		var charged, refunded, charges, refunds int64
-		err := pool().QueryRow(r.Context(), `SELECT charged, refunded, charges, refunds FROM merchant_daily_totals WHERE merchant_id = $1 AND day = $2`,
-			r.PathValue("id"), day).Scan(&charged, &refunded, &charges, &refunds)
+		err := db.QueryRow(r.Context(), `SELECT charged, refunded, charges, refunds FROM merchant_daily_totals WHERE merchant_id = $1 AND day = $2`,
+			id, day).Scan(&charged, &refunded, &charges, &refunds)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			logger.Error("totals query failed", "err", err)
-			http.Error(w, `{"error":"temporarily unavailable"}`, http.StatusServiceUnavailable)
+			slog.Error("totals query failed", "err", err.Error())
+			platform.JSON(w, http.StatusServiceUnavailable, map[string]string{"error": "database unavailable"})
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"merchant_id": r.PathValue("id"), "date": day,
-			"charged": charged, "refunded": refunded, "net": charged - refunded,
-			"charges": charges, "refunds": refunds,
+		platform.JSON(w, http.StatusOK, map[string]any{
+			"merchant_id": id, "date": day, "charged": charged, "refunded": refunded,
+			"charges": charges, "refunds": refunds, "net": charged - refunded,
 		})
 	})
 	return mux

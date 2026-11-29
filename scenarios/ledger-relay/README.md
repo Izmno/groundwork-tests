@@ -13,7 +13,7 @@ Choices recorded for the report:
 
 - **Broker:** NATS JetStream instead of Kafka (lighter; image on mirror.gcr.io). Publishes do not set `Nats-Msg-Id`, so the consumer's own deduplication is what L2 exercises.
 - **Databases:** one Postgres server with two databases (`ledger`, `totals`), each reached through its own Toxiproxy proxy so L5 can break only the consumer's.
-- **Per-card order:** the consumer's max ack pending equals its fetch batch, so a redelivered batch is always the oldest one; violations are recorded in `order_violations` and checked.
+- **Per-card order:** only the oldest unsent row of each card is eligible for a relay batch. The consumer processes in delivery order with max ack pending equal to its fetch batch; the 2026-11-29 second run showed that this does not keep order after a broker freeze (see its report).
 - **Dependencies:** `github.com/jackc/pgx/v5` (Postgres driver and pool), `github.com/nats-io/nats.go` (JetStream client). Nothing else beyond groundwork and the harness.
 
 Run with `make check S=ledger-relay` (set `GWT_REPEAT=1` for a quick pass). Secrets in `secrets/` are test values.

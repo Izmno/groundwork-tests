@@ -1,25 +1,21 @@
 | Variable | Type | Required | Secret | Default | Description |
 | --- | --- | --- | --- | --- | --- |
-| `TOTALS_HTTP_ADDR` | `string` |  |  | `:8080` | Totals API listen address |
+| `TOTALS_HTTP_ADDR` | `string` |  |  | `:8080` | API listen address |
 | `TOTALS_ADMIN_ADDR` | `string` |  |  | `:9090` | Admin listen address (health, readiness, stats, debug) |
-| `TOTALS_DB_DSN` | `string` | yes | yes |  | Postgres DSN of the totals database |
-| `TOTALS_DB_MAX_CONNS` | `int` |  |  | `8` | Maximum pool connections |
-| `TOTALS_DB_CONNECT_TIMEOUT` | `time.Duration` |  |  | `30s` | How long Start waits for the database |
-| `TOTALS_BROKERS` | `[]string` | yes |  |  | NATS server addresses (host:port), comma separated |
-| `TOTALS_BROKER_TOKEN` | `string` | yes | yes |  | NATS auth token |
-| `TOTALS_STREAM` | `string` |  |  | `LEDGER` | JetStream stream holding ledger events |
-| `TOTALS_SUBJECT` | `string` |  |  | `ledger.card` | Subject prefix; events go to <subject>.<card id> |
-| `TOTALS_DURABLE` | `string` |  |  | `totals` | Durable JetStream consumer name |
-| `TOTALS_FETCH_BATCH` | `int` |  |  | `100` | Messages per fetch; also the consumer's max ack pending, which keeps per-card order across redeliveries |
-| `TOTALS_FETCH_WAIT` | `time.Duration` |  |  | `1s` | Longest wait for a fetch to fill |
-| `TOTALS_ACK_WAIT` | `time.Duration` |  |  | `10s` | Broker redelivers a message not acked within this time |
-| `TOTALS_APPLY_TIMEOUT` | `time.Duration` |  |  | `5s` | Bound on one database transaction |
-| `TOTALS_BACKOFF_MIN` | `time.Duration` |  |  | `100ms` | First retry wait after a failed apply |
-| `TOTALS_BACKOFF_MAX` | `time.Duration` |  |  | `5s` | Longest retry wait after failed applies |
-| `TOTALS_LOG_LEVEL` | `slog.Level` |  |  |  | Log level |
-| `TOTALS_START_TIMEOUT` | `time.Duration` |  |  |  | Per-service start timeout (0 means none, the groundwork default) |
+| `TOTALS_DB_DSN` | `string` | yes | yes |  | Postgres connection string |
+| `TOTALS_DB_CONNECT_TIMEOUT` | `time.Duration` |  |  | `5s` | Timeout for opening one connection, and for the startup ping |
+| `TOTALS_DB_MAX_CONNS` | `int32` |  |  | `20` | Maximum pool size |
+| `TOTALS_BROKERS` | `[]string` | yes |  |  | NATS servers as host:port, comma-separated |
+| `TOTALS_BROKER_TOKEN` | `string` |  | yes |  | NATS auth token |
+| `TOTALS_DURABLE` | `string` |  |  | `totals` | JetStream durable consumer name |
+| `TOTALS_ACK_WAIT` | `time.Duration` |  |  | `30s` | Redelivery delay for an unacknowledged event |
+| `TOTALS_FETCH_BATCH` | `int` |  |  | `100` | Events fetched at once (also the max ack pending, which keeps redeliveries in order) |
+| `TOTALS_APPLY_TIMEOUT` | `time.Duration` |  |  | `2s` | Timeout for applying one event to the database |
+| `TOTALS_BACKOFF_MAX` | `time.Duration` |  |  | `5s` | Longest pause between attempts to apply an event while the database fails |
+| `TOTALS_LOG_LEVEL` | `slog.Level` |  |  |  | Log level (debug, info, warn, error) |
+| `TOTALS_START_TIMEOUT` | `time.Duration` |  |  |  | Per-service start timeout (0 means none) |
 | `TOTALS_STOP_TIMEOUT` | `time.Duration` |  |  | `15s` | Per-service stop timeout |
-| `TOTALS_DRAIN_DELAY` | `time.Duration` |  |  | `0s` | Wait between the shutdown request and stopping services |
+| `TOTALS_DRAIN_DELAY` | `time.Duration` |  |  |  | Wait between the shutdown request and stopping services, while /readyz reports 503 |
 | `TOTALS_DEBUG_FAULTS` | `bool` |  |  |  | Enable fault injection endpoints and knobs (tests only) |
 | `TOTALS_DEBUG_START_DELAY` | `time.Duration` |  |  |  | A debug service whose Start blocks this long, honouring its context |
 | `TOTALS_DEBUG_LATE_START` | `time.Duration` |  |  |  | A debug service whose Start ignores its context, sleeps this long, then opens DEBUG_LATE_ADDR |
