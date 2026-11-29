@@ -6,6 +6,11 @@ GO_BUILD := CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath
 
 .PHONY: help build toxiproxy docs up down check vet test
 
+# A scenario can add host-built third-party binaries (e.g. MinIO) by defining
+# EXTRA_BINS and their rules in scenarios/<name>/scenario.mk.
+EXTRA_BINS :=
+-include $(SDIR)/scenario.mk
+
 help:
 	@echo "make build S=<scenario>   build every cmd/* binary and toxiproxy into $(SDIR)/bin"
 	@echo "make docs S=<scenario>    regenerate CONFIG.md and .env.example for each binary"
@@ -21,7 +26,7 @@ $(SDIR)/bin/toxiproxy-server:
 
 toxiproxy: $(SDIR)/bin/toxiproxy-server
 
-build: toxiproxy
+build: toxiproxy $(EXTRA_BINS)
 	cd $(SDIR) && for d in cmd/*/; do n=$$(basename $$d); $(GO_BUILD) -o bin/$$n ./$$d || exit 1; done
 
 docs: build
