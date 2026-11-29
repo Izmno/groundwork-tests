@@ -1,0 +1,97 @@
+# Thumbnailer stack: upload-api and thumb-worker replicas, with Postgres,
+# NATS JetStream and MinIO behind Toxiproxy. Build binaries first with
+# `make build S=thumbnailer` (it also builds MinIO and Toxiproxy from source).
+#
+# thumb-worker-2 and thumb-worker-3 are in the "scale" profile: the common
+# checks run against one worker, the T checks start the other two.
+name: gwt-thumbnailer
+
+x-worker: &worker
+  build:
+    context: .
+    dockerfile: ../../harness/images/service.Dockerfile
+    args: {BIN: bin/thumb-worker}
+  environment: &worker-env
+    NATS_URL: nats://toxiproxy:14222
+    S3_ENDPOINT: toxiproxy:19001
+    S3_ACCESS_KEY_FILE: /run/secrets/s3_access_key
+    S3_SECRET_KEY_FILE: /run/secrets/s3_secret_key
+    DATABASE_URL_FILE: /run/secrets/database_url
+    THUMB_CONCURRENCY: "4"
+    THUMB_EXTRA_WORK: 2s
+    THUMB_LOG_LEVEL: info
+  volumes: &worker-volumes
+    - ./secrets/s3_access_key:/run/secrets/s3_access_key:ro
+    - ./secrets/s3_secret_key:/run/secrets/s3_secret_key:ro
+    - ./secrets/database_url:/run/secrets/database_url:ro
+  stop_grace_period: 30s
+  depends_on: [toxiproxy]
+
+services:
+  postgres:
+    image: mirror.gcr.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_USER: thumbs
+      POSTGRES_DB: thumbs
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    volumes: ["./secrets/postgres_password:/run/secrets/postgres_password:ro"]
+
+  nats:
+    image: mirror.gcr.io/library/nats:2.10-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports: ["18222:8222"]
+
+  minio:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/minio}
+    command: ["server", "/data", "--address", ":9000"]
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/s3_access_key
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/s3_secret_key
+    volumes:
+      - ./secrets/s3_access_key:/run/secrets/s3_access_key:ro
+      - ./secrets/s3_secret_key:/run/secrets/s3_secret_key:ro
+    ports: ["19900:9000"]
+
+  toxiproxy:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/toxiproxy-server}
+    command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
+    volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
+    ports: ["18474:8474"]
+    depends_on: [postgres, nats, minio]
+
+  upload-api:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/upload-api}
+    environment:
+      NATS_URL: nats://toxiproxy:14222
+      S3_ENDPOINT: toxiproxy:19000
+      S3_ACCESS_KEY_FILE: /run/secrets/s3_access_key
+      S3_SECRET_KEY_FILE: /run/secrets/s3_secret_key
+      DATABASE_URL_FILE: /run/secrets/database_url
+      UPLOAD_LOG_LEVEL: info
+    volumes: *worker-volumes
+    ports: ["18080:8080", "19090:9090"]
+    stop_grace_period: 30s
+    depends_on: [toxiproxy]
+
+  thumb-worker:
+    <<: *worker
+    ports: ["19091:9090"]
+
+  thumb-worker-2:
+    <<: *worker
+    ports: ["19092:9090"]
+    profiles: [scale]
+
+  thumb-worker-3:
+    <<: *worker
+    ports: ["19093:9090"]
+    profiles: [scale]

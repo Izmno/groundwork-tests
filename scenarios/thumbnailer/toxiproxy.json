@@ -1,0 +1,6 @@
+[
+  {"name": "postgres", "listen": "0.0.0.0:15432", "upstream": "postgres:5432", "enabled": true},
+  {"name": "nats", "listen": "0.0.0.0:14222", "upstream": "nats:4222", "enabled": true},
+  {"name": "minio_upload", "listen": "0.0.0.0:19000", "upstream": "minio:9000", "enabled": true},
+  {"name": "minio_worker", "listen": "0.0.0.0:19001", "upstream": "minio:9000", "enabled": true}
+]
