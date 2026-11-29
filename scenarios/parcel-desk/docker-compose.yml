@@ -1,0 +1,47 @@
+# Parcel Desk: parcel-api on Postgres 16, every DB connection through
+# Toxiproxy. Build binaries first with `make build S=parcel-desk`.
+# Wiring: load -> parcel-api :8080 -> toxiproxy :15432 -> postgres :5432
+name: gwt-parcel-desk
+
+services:
+  postgres:
+    image: mirror.gcr.io/library/postgres:16-alpine
+    environment:
+      POSTGRES_USER: parcel
+      POSTGRES_DB: parcels
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    # Test database: durability off so the 2M-row seed is quick.
+    command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off",
+              "-c", "shared_buffers=256MB", "-c", "max_connections=200"]
+    volumes:
+      - ./secrets/db_password:/run/secrets/db_password:ro
+      - ./db:/seed:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "parcel", "-d", "parcels"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  toxiproxy:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/toxiproxy-server}
+    command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
+    volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
+    ports: ["18474:8474"]
+
+  parcel-api:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/parcel-api}
+    environment:
+      PARCEL_DB_URL_FILE: /run/secrets/db_url
+      PARCEL_LOG_LEVEL: info
+    volumes: ["./secrets/db_url:/run/secrets/db_url:ro"]
+    ports: ["18080:8080", "19090:9090"]
+    stop_grace_period: 30s
+    depends_on:
+      toxiproxy: {condition: service_started}
+      postgres: {condition: service_healthy}
