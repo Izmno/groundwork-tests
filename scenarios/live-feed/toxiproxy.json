@@ -1,0 +1,5 @@
+[
+  {"name": "postgres", "listen": "0.0.0.0:15432", "upstream": "postgres:5432", "enabled": true},
+  {"name": "redis-publisher", "listen": "0.0.0.0:16379", "upstream": "redis:6379", "enabled": true},
+  {"name": "redis-gateway", "listen": "0.0.0.0:16380", "upstream": "redis:6379", "enabled": true}
+]

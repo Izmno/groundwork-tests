@@ -7,7 +7,7 @@ Shared tooling for the groundwork-tests scenarios. Stdlib only, except for groun
 | `compose` | Drive `docker compose` for a scenario: up with per-service env overrides, stop (with the grace period), kill with a signal, pause, network disconnect, logs, exit codes. |
 | `toxi` | Toxiproxy HTTP client: create proxies, add/remove toxics (latency, reset_peer, timeout, ...), enable/disable. |
 | `probe` | Poll `/readyz` every 250 ms and record status transitions with timestamps. |
-| `load` | Constant-rate HTTP load generator with per-status counts, transport error classes and latency percentiles. |
+| `load` | Constant-rate HTTP load generator with per-status counts, transport error classes and latency percentiles. Also an SSE client fleet (`StartSSE`) that follows `retry:` hints, reconnects with `Last-Event-ID`, detects gaps and measures publish-to-client latency; `StartSSEProcs` splits a large fleet over several `cmd/sseload` processes. |
 | `logs` | Parse JSON log lines; find lifecycle messages, stack traces, crash dumps and leaked secrets. |
 | `report` | Collect check results and write `runs/<date>-<scenario>.md`. |
 | `common` | The common checks C1 to C13 (C1 to C12 from the Tests page, C13 added after the first canary run), run against any service that follows the contract below. |
@@ -84,3 +84,4 @@ Notes from building the harness in a cloud agent container:
 - Containers often cannot reach the internet through the agent's proxy. That is why binaries are built on the host and only copied into images.
 - groundwork needs Go 1.26; with `GOTOOLCHAIN=auto` an older local Go downloads it automatically.
 - A full common-check run takes about 3 minutes per service, most of it C11 waiting out the 30s grace period.
+- A process cannot hold more than 20,000 open files, and neither `ulimit` nor `docker run --ulimit` can raise it. For tens of thousands of connections, split clients over processes (`load.StartSSEProcs`) and connect to container IPs on a fixed compose subnet instead of published ports (docker-proxy is a single process). Set `net.ipv4.tcp_tw_reuse=1` and widen `ip_local_port_range` (keeping it above the published ports, e.g. 20000-65000) when runs reconnect many sockets (see `scenarios/live-feed/checks`).
