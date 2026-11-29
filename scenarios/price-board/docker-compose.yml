@@ -1,0 +1,77 @@
+# Price Board stack: three price-board replicas, Redis, Postgres and the
+# fake partner API, every backing piece behind Toxiproxy.
+# Build binaries first with `make build S=price-board`.
+name: gwt-price-board
+
+x-price-board: &price-board
+  build:
+    context: .
+    dockerfile: ../../harness/images/service.Dockerfile
+    args: {BIN: bin/price-board}
+  volumes: ["./secrets:/run/secrets:ro"]
+  stop_grace_period: 30s
+  depends_on: [toxiproxy]
+
+x-price-env: &price-env
+  PRICE_REDIS_ADDR: toxiproxy:16379
+  PRICE_POSTGRES_DSN_FILE: /run/secrets/postgres_dsn
+  PRICE_PARTNER_URL: http://toxiproxy:18000
+  PRICE_PARTNER_KEY_FILE: /run/secrets/partner_key
+  PRICE_LOG_LEVEL: info
+
+services:
+  redis:
+    image: mirror.gcr.io/library/redis:7-alpine
+
+  postgres:
+    image: mirror.gcr.io/library/postgres:16-alpine
+    environment:
+      POSTGRES_USER: price
+      POSTGRES_PASSWORD: pg-secret-3f9a1d
+      POSTGRES_DB: price
+    volumes: ["./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
+
+  partner-fake:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/partner-fake}
+    environment:
+      PARTNER_KEYS_FILE: /run/secrets/partner_accepted_keys
+      # Faster than the spec's 1-8s per page so a normal refresh takes ~4s;
+      # checks that need slow pages change it through POST /control.
+      PARTNER_LATENCY_MIN: 50ms
+      PARTNER_LATENCY_MAX: 200ms
+    volumes: ["./secrets:/run/secrets:ro"]
+    ports: ["18090:8080"]
+
+  toxiproxy:
+    build:
+      context: .
+      dockerfile: ../../harness/images/service.Dockerfile
+      args: {BIN: bin/toxiproxy-server}
+    command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
+    volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
+    ports: ["18474:8474"]
+    depends_on: [redis, postgres, partner-fake]
+
+  price-board-1:
+    <<: *price-board
+    environment:
+      <<: *price-env
+      PRICE_REPLICA: price-board-1
+    ports: ["18081:8080", "19091:9090"]
+
+  price-board-2:
+    <<: *price-board
+    environment:
+      <<: *price-env
+      PRICE_REPLICA: price-board-2
+    ports: ["18082:8080", "19092:9090"]
+
+  price-board-3:
+    <<: *price-board
+    environment:
+      <<: *price-env
+      PRICE_REPLICA: price-board-3
+    ports: ["18083:8080", "19093:9090"]
