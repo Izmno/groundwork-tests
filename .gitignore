@@ -1,0 +1,26 @@
+# Binaries and build output
+*.exe
+*.test
+/bin/
+/dist/
+
+# Coverage and profiles
+*.out
+coverage.txt
+*.prof
+
+# Go workspace
+go.work
+go.work.sum
+vendor/
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Editor and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
