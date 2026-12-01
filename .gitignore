@@ -26,3 +26,20 @@ vendor/
 # Harness
 scenarios/*/bin/
 scenarios/*/.override.*.yml
+
+# Run output (never committed; see RUNBOOK.md). Each run is kept only as the
+# zip artifact of the workflow run that produced it. Hand-written fixtures
+# under cmd/ stay tracked: the canary service and Price Board's partner-fake.
+/out/
+/runs/
+scenarios/*/cmd/*/CONFIG.md
+scenarios/*/cmd/*/.env.example
+scenarios/*/FINDINGS.md
+scenarios/*/LEDGER.md
+scenarios/*/VERDICT.md
+scenarios/*/cmd/
+scenarios/*/internal/
+!scenarios/canary/cmd/
+!scenarios/price-board/cmd/
+scenarios/price-board/cmd/*
+!scenarios/price-board/cmd/partner-fake/
