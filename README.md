@@ -19,25 +19,40 @@ Those findings become issues on the main repo.
 ## Layout
 
 ```text
+SPEC-COMMON.md               ground rules, standard harness, common checks C1 to C13, report format
+RUNBOOK.md                   what the agent does in a run (generate, analyse)
 harness/                     shared tooling: compose, toxiproxy, load, probes, logs, reports, common checks
 harness/README.md            the fault-injection contract every scenario service follows
-scenarios/canary/            a minimal service that follows the contract; the harness's own e2e test
-scenarios/<name>/            one scenario: cmd/<service>/, docker-compose.yml, checks/
-runs/<date>-<name>.md        the report of each run
+scenarios/canary/            a minimal hand-written service that follows the contract; the harness's own e2e test
+scenarios/<name>/            one scenario: SPEC.md, docker-compose.yml, checks/, seed data, test secrets
+scripts/                     packaging, the agent wrapper, the CI guard
+.github/workflows/           CI, and the scenario-run workflow
 ```
 
-The scenario specs live on the project's Notion Tests page until they are copied into each scenario's README.
+The specs in this repo are the source of truth. Discussion about them (planned changes, new scenarios, how the scenarios compare) happens on the project's Notion pages.
 
-## Running
+## What is never committed
+
+A run's output is a throwaway product of that run. The generated service code (`scenarios/<name>/cmd/`, `internal/`), its generated `CONFIG.md` and `.env.example`, the check results, logs and the report all go to `out/` and into one zip, which is kept only as the artifact of the workflow run that produced it. `.gitignore` covers these paths and the `no-run-output` CI job fails if any of them is tracked. The exceptions are hand-written fixtures: the canary service and Price Board's `partner-fake`.
+
+Runs from before this layout (2026-11-29) are in git history at commit `5fe16dc`.
+
+## Running in GitHub Actions
+
+Start the **Scenario run** workflow (`scenario-run.yml`) from the Actions tab. Inputs: the scenarios to run, the groundwork branch, tag or commit, `GWT_REPEAT`, and the model. Each scenario is one job: an agent writes the services from the spec, the checks run without AI, the agent writes the report, and the job uploads one zip. Each scenario has a hard budget of $10 of API usage. See `RUNBOOK.md`.
+
+## Running locally
 
 Requirements: Go 1.26, Docker with Compose v2, Linux/amd64 (binaries are built on the host).
 
 ```bash
 make build S=canary     # build binaries and toxiproxy
-make check S=canary     # run every check and write runs/<date>-canary.md
+make check S=canary     # run every check; results and logs go to out/canary/
 make check S=canary RUN='TestCommon/C5'
 make down S=canary
 ```
+
+For a scenario, the services under `cmd/` have to be written first (that is what a run does). `make package S=<name>` zips a run and `make clean-run S=<name>` deletes the generated code so the next run starts empty.
 
 ## License
 
