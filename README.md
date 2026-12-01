@@ -41,6 +41,8 @@ Runs from before this layout (2026-11-29) are in git history at commit `5fe16dc`
 
 Start the **Scenario run** workflow (`scenario-run.yml`) from the Actions tab. Inputs: the scenarios to run, the groundwork branch, tag or commit, `GWT_REPEAT`, and the model. Each scenario is one job: an agent writes the services from the spec, the checks run without AI, the agent writes the report, and the job uploads one zip. Each scenario has a hard budget of $10 of API usage. See `RUNBOOK.md`.
 
+The agent steps run Claude Code through [OpenRouter](https://openrouter.ai), so the repository needs one secret, `OPENROUTER_API_KEY`. The model input takes an OpenRouter model slug (default `anthropic/claude-sonnet-5.5`; see [openrouter.ai/models](https://openrouter.ai/models)). The budget uses that model's current OpenRouter prices, so any slug works, but open models can be weaker at using tools: try one scenario first.
+
 ## Running locally
 
 Requirements: Go 1.26, Docker with Compose v2, Linux/amd64 (binaries are built on the host).
