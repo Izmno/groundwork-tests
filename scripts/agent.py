@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Run one agent step of a scenario run, within its budget.
+
+Usage: scripts/agent.py <generate|analyse> <scenario>
+
+This is the only place that knows which agent runs. The prompts are the
+parts of RUNBOOK.md, and the steps talk to each other only through files at
+fixed paths, so another agent can be added here later without touching the
+workflow or the runbook.
+
+Environment:
+
+  AGENT                    agent to run; only "claude-code" for now
+  AGENT_MODEL              model (default: $ANTHROPIC_MODEL, else claude-sonnet-5-5)
+  AGENT_TOTAL_BUDGET_USD   hard limit for all agent steps of one scenario (default 10)
+  AGENT_RESERVE_USD        kept back from the total for overshoot (default 1)
+  AGENT_GENERATE_BUDGET_USD  limit for Generate (default 7)
+  AGENT_ANALYSE_BUDGET_USD   limit for Analyse (default: whatever is left)
+  AGENT_PRICES             "in,out,cache_write,cache_read" in USD per million
+                           tokens, for a model not in PRICES below
+  GWT_OUT                  the run's output directory (default out/<scenario>)
+  GROUNDWORK_SHA           groundwork commit under test (default: from go.mod)
+
+Claude Code itself reads ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN and
+ANTHROPIC_BASE_URL from the environment, so pointing it at another
+Anthropic-compatible gateway needs no change here beyond prices.
+
+Outputs, in the output directory:
+
+  agent/<step>.jsonl       the agent's full transcript (stream-json)
+  cost.json                cost and tokens per step, and the total
+  BUDGET_EXHAUSTED         present when a step was stopped by its budget
+
+Exit codes: 0 done, 3 stopped by the budget, 1 any other failure.
+"""
+
+import json
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import sys
+import time
+
+# USD per million tokens: input, output, cache write (5 min), cache read.
+PRICES = {
+    "claude-sonnet-5-5": (2.00, 10.00, 2.50, 0.10),
+    "claude-opus-5-5": (4.00, 20.00, 5.00, 0.20),
+}
+
+DEFAULT_MODEL = "claude-sonnet-5-5"
+
+TOOLS = {
+    "generate": [
+        "Read", "Edit", "Write", "Glob", "Grep", "TodoWrite",
+        "Bash(go:*)", "Bash(gofmt:*)", "Bash(make:*)", "Bash(docker:*)",
+        "Bash(curl:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)",
+        "Bash(tail:*)", "Bash(grep:*)", "Bash(find:*)", "Bash(wc:*)",
+        "Bash(mkdir:*)", "Bash(cd:*)", "Bash(sleep:*)",
+    ],
+    "analyse": [
+        "Read", "Write", "Edit", "Glob", "Grep", "TodoWrite",
+        "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)",
+        "Bash(grep:*)", "Bash(wc:*)", "Bash(jq:*)", "Bash(mkdir:*)",
+    ],
+}
+# No subagents (their cost is harder to follow) and no web access.
+DISALLOWED = ["Task", "Agent", "WebFetch", "WebSearch"]
+
+EXIT_BUDGET = 3
+
+
+def env(name, default=""):
+    return os.environ.get(name) or default
+
+
+def repo_root():
+    out = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True)
+    return pathlib.Path(out.strip())
+
+
+def groundwork_sha(root, scenario):
+    sha = env("GROUNDWORK_SHA")
+    if sha:
+        return sha
+    go_mod = root / "scenarios" / scenario / "go.mod"
+    for line in go_mod.read_text().splitlines():
+        fields = line.replace("require ", "").split()
+        if len(fields) >= 2 and fields[0] == "github.com/Izmno/groundwork":
+            return fields[1]
+    return "unknown"
+
+
+def prompt_for(root, step, values):
+    text = (root / "RUNBOOK.md").read_text()
+    m = re.search(rf"<!-- prompt:{step} -->\n(.*?)<!-- prompt:", text, re.S)
+    if not m:
+        raise SystemExit(f"RUNBOOK.md has no prompt:{step} section")
+    prompt = m.group(1).strip()
+    for key, value in values.items():
+        prompt = prompt.replace("{{" + key + "}}", value)
+    return prompt
+
+
+def prices_for(model):
+    if env("AGENT_PRICES"):
+        parts = [float(p) for p in env("AGENT_PRICES").split(",")]
+        if len(parts) != 4:
+            raise SystemExit("AGENT_PRICES needs 4 values: in,out,cache_write,cache_read")
+        return tuple(parts)
+    if model in PRICES:
+        return PRICES[model]
+    raise SystemExit(f"no prices for model {model}: set AGENT_PRICES, or the budget cannot be enforced")
+
+
+def estimate(usage_by_message, prices):
+    p_in, p_out, p_cw, p_cr = prices
+    total = 0.0
+    for u in usage_by_message.values():
+        total += (u.get("input_tokens", 0) * p_in
+                  + u.get("output_tokens", 0) * p_out
+                  + u.get("cache_creation_input_tokens", 0) * p_cw
+                  + u.get("cache_read_input_tokens", 0) * p_cr) / 1e6
+    return total
+
+
+def load_cost(path):
+    if path.exists():
+        return json.loads(path.read_text())
+    return {"steps": {}}
+
+
+def step_budget(step, cost):
+    """The budget for this step: its own limit, capped by what the total leaves.
+
+    A step is stopped after the response that passes its budget, so it can
+    overshoot by up to one response (well under $1 on Sonnet 5.5). The
+    reserve keeps the total under the hard limit even then.
+    """
+    total = float(env("AGENT_TOTAL_BUDGET_USD", "10"))
+    reserve = float(env("AGENT_RESERVE_USD", "1"))
+    spent = sum(s.get("cost_usd", 0) for name, s in cost["steps"].items() if name != step)
+    own = env(f"AGENT_{step.upper()}_BUDGET_USD", "7" if step == "generate" else str(total))
+    return total, max(0.0, min(float(own), total - reserve - spent))
+
+
+def run_claude_code(root, step, prompt, model, budget, prices, transcript):
+    """Run Claude Code headless and stop it at the budget.
+
+    Two guards: Claude Code's own --max-budget-usd, and a running estimate
+    from the token usage in the transcript that stops the process if it
+    passes the budget anyway. Returns (cost_usd, usage, stopped_by_budget, ok).
+    """
+    cmd = [
+        "claude", "-p", prompt,
+        "--model", model,
+        "--max-budget-usd", f"{budget:.2f}",
+        "--output-format", "stream-json", "--verbose",
+        "--permission-mode", "acceptEdits",
+        "--no-session-persistence",
+        "--allowedTools", *TOOLS[step],
+        "--disallowedTools", *DISALLOWED,
+    ]
+    child_env = dict(os.environ)
+    child_env.setdefault("DISABLE_AUTOUPDATER", "1")
+    child_env.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+
+    usage_by_message = {}
+    result = None
+    stopped = False
+    proc = subprocess.Popen(cmd, cwd=root, env=child_env, stdout=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, text=True, bufsize=1)
+    with transcript.open("w") as tx:
+        for line in proc.stdout:
+            tx.write(line)
+            tx.flush()
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "assistant":
+                msg = event.get("message", {})
+                if msg.get("id") and msg.get("usage"):
+                    usage_by_message[msg["id"]] = msg["usage"]
+            elif event.get("type") == "result":
+                result = event
+            if not stopped and estimate(usage_by_message, prices) > budget:
+                stopped = True
+                print(f"{step}: estimated cost passed ${budget:.2f}, stopping the agent", file=sys.stderr)
+                proc.send_signal(signal.SIGTERM)
+                deadline = time.time() + 15
+                while proc.poll() is None and time.time() < deadline:
+                    time.sleep(0.5)
+                if proc.poll() is None:
+                    proc.kill()
+    code = proc.wait()
+
+    est = estimate(usage_by_message, prices)
+    cost = est
+    ok = code == 0 and not stopped
+    if result:
+        cost = max(float(result.get("total_cost_usd") or 0), est)
+        subtype = str(result.get("subtype", ""))
+        if "budget" in subtype:
+            stopped = True
+        if result.get("is_error"):
+            ok = False
+    if cost >= budget * 0.98:
+        stopped = True
+    totals = {}
+    for u in usage_by_message.values():
+        for k, v in u.items():
+            if isinstance(v, int):
+                totals[k] = totals.get(k, 0) + v
+    return cost, totals, stopped, ok and not stopped
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in TOOLS:
+        print(__doc__, file=sys.stderr)
+        return 2
+    step, scenario = sys.argv[1], sys.argv[2]
+    root = repo_root()
+    out = pathlib.Path(env("GWT_OUT") or root / "out" / scenario).resolve()
+    (out / "agent").mkdir(parents=True, exist_ok=True)
+    cost_path = out / "cost.json"
+    cost = load_cost(cost_path)
+
+    agent = env("AGENT", "claude-code")
+    if agent != "claude-code":
+        raise SystemExit(f"agent {agent} is not implemented in scripts/agent.py")
+    model = env("AGENT_MODEL") or env("ANTHROPIC_MODEL") or DEFAULT_MODEL
+    prices = prices_for(model)
+    total, budget = step_budget(step, cost)
+
+    entry = {"agent": agent, "model": model, "budget_usd": round(budget, 2)}
+    if budget < 0.25:
+        print(f"{step}: only ${budget:.2f} of the ${total:.2f} budget left, not starting", file=sys.stderr)
+        entry.update(cost_usd=0.0, stopped_by_budget=True, ok=False)
+        code = EXIT_BUDGET
+    else:
+        prompt = prompt_for(root, step, {
+            "SCENARIO": scenario,
+            "GROUNDWORK_SHA": groundwork_sha(root, scenario),
+            "OUT": str(out),
+            "BUDGET_USD": f"{budget:.2f}",
+        })
+        started = time.time()
+        spent, usage, stopped, ok = run_claude_code(
+            root, step, prompt, model, budget, prices, out / "agent" / f"{step}.jsonl")
+        entry.update(cost_usd=round(spent, 4), usage=usage, stopped_by_budget=stopped,
+                     ok=ok, minutes=round((time.time() - started) / 60, 1))
+        code = EXIT_BUDGET if stopped else (0 if ok else 1)
+
+    cost["steps"][step] = entry
+    cost["total_budget_usd"] = total
+    cost["total_cost_usd"] = round(sum(s.get("cost_usd", 0) for s in cost["steps"].values()), 4)
+    cost_path.write_text(json.dumps(cost, indent=2) + "\n")
+    if code == EXIT_BUDGET:
+        (out / "BUDGET_EXHAUSTED").write_text(f"{step} stopped at ${entry.get('cost_usd', 0):.2f} of ${budget:.2f}\n")
+    print(f"{step}: ${entry.get('cost_usd', 0):.2f} of ${budget:.2f}, exit {code}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
