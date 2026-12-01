@@ -3,6 +3,7 @@
 package report
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,16 +39,16 @@ const (
 
 // Result is one check against one target.
 type Result struct {
-	ID       string // e.g. "C5" or "P2"
-	Title    string
-	Target   string // service name
-	Status   Status
-	Expected string
-	Observed string
-	Evidence []string // log excerpts, timelines, load summaries
-	Suspect  string   // suspect text, when the check tests one
-	Verdict  Verdict
-	Duration time.Duration
+	ID       string        `json:"id"` // e.g. "C5" or "P2"
+	Title    string        `json:"title"`
+	Target   string        `json:"target"` // service name
+	Status   Status        `json:"status"`
+	Expected string        `json:"expected,omitempty"`
+	Observed string        `json:"observed,omitempty"`
+	Evidence []string      `json:"evidence,omitempty"` // log excerpts, timelines, load summaries
+	Suspect  string        `json:"suspect,omitempty"`  // suspect text, when the check tests one
+	Verdict  Verdict       `json:"verdict,omitempty"`
+	Duration time.Duration `json:"duration_ns"`
 }
 
 // Report gathers results for one scenario run.
@@ -138,9 +139,10 @@ func splitID(id string) (string, int) {
 	return id[:i], n
 }
 
-// Markdown renders the report. Sections the agent writes by hand (bugs,
-// missing features, friction, ledger) are read from files next to the
-// scenario: FINDINGS.md and LEDGER.md. When missing, a placeholder is left.
+// Markdown renders the check results. The sections an agent writes (verdict,
+// bugs, missing features, friction, ledger) are read from VERDICT.md,
+// FINDINGS.md and LEDGER.md in dir when present; otherwise a placeholder
+// points to report.md, which the Analyse step of a run writes (RUNBOOK.md).
 func (r *Report) Markdown(scenarioDir string) string {
 	var b strings.Builder
 	date := r.Started.Format("2006-01-02")
@@ -154,7 +156,7 @@ func (r *Report) Markdown(scenarioDir string) string {
 	}
 	fmt.Fprintf(&b, "Results: %d pass, %d fail, %d partial, %d observed, %d error, %d skipped.\n\n",
 		counts[Pass], counts[Fail], counts[Partial], counts[Observed], counts[Error], counts[Skipped])
-	b.WriteString(section(scenarioDir, "VERDICT.md", "_Verdict: to be written by the agent after reviewing the results._"))
+	b.WriteString(section(scenarioDir, "VERDICT.md", "_Verdict: written by the Analyse step in report.md._"))
 
 	b.WriteString("## Check results\n\n")
 	b.WriteString("| Check | Target | Status | Observed |\n| --- | --- | --- | --- |\n")
@@ -198,8 +200,8 @@ func (r *Report) Markdown(scenarioDir string) string {
 		b.WriteString("None tested.\n")
 	}
 	b.WriteString("\n")
-	b.WriteString(section(scenarioDir, "FINDINGS.md", "## Bugs\n\n_To be written by the agent._\n\n## Missing features\n\n_To be written by the agent._\n\n## Friction\n\n_To be written by the agent._\n"))
-	b.WriteString(section(scenarioDir, "LEDGER.md", "## Extra-code ledger\n\n_To be written by the agent._\n"))
+	b.WriteString(section(scenarioDir, "FINDINGS.md", "## Bugs, missing features, friction\n\n_Written by the Analyse step in report.md._\n"))
+	b.WriteString(section(scenarioDir, "LEDGER.md", "## Extra-code ledger\n\n_Written by the Analyse step in report.md._\n"))
 	return b.String()
 }
 
@@ -212,13 +214,53 @@ func section(dir, name, fallback string) string {
 	return fallback + "\n"
 }
 
-// Write renders the report to runs/<date>-<scenario>.md under repoRoot.
+// OutDir is where a run's output goes: $GWT_OUT when set, otherwise
+// out/<scenario> under repoRoot. Nothing in it is ever committed.
+func OutDir(repoRoot, scenario string) string {
+	if d := os.Getenv("GWT_OUT"); d != "" {
+		return d
+	}
+	return filepath.Join(repoRoot, "out", scenario)
+}
+
+// Summary is the machine-readable form of a run's check results, written
+// as results.json next to checks.md.
+type Summary struct {
+	Scenario   string         `json:"scenario"`
+	Groundwork string         `json:"groundwork"`
+	Go         string         `json:"go"`
+	Started    time.Time      `json:"started"`
+	Counts     map[Status]int `json:"counts"`
+	Results    []Result       `json:"results"`
+}
+
+// Summary returns the results with their counts per status.
+func (r *Report) Summary() Summary {
+	res := r.Results()
+	counts := map[Status]int{}
+	for _, x := range res {
+		counts[x.Status]++
+	}
+	return Summary{Scenario: r.Scenario, Groundwork: r.Groundwork, Go: runtime.Version(),
+		Started: r.Started.UTC(), Counts: counts, Results: res}
+}
+
+// Write renders the check results to checks.md and results.json in the
+// run's output directory (OutDir) and returns the path of checks.md.
+// scenarioDir is passed to Markdown for any hand-written sections.
 func (r *Report) Write(repoRoot, scenarioDir string) (string, error) {
-	dir := filepath.Join(repoRoot, "runs")
+	dir := OutDir(repoRoot, r.Scenario)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%s-%s.md", r.Started.Format("2006-01-02"), r.Scenario))
+	data, err := json.MarshalIndent(r.Summary(), "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "results.json"), append(data, '\n'), 0o644); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "checks.md")
 	return path, os.WriteFile(path, []byte(r.Markdown(scenarioDir)), 0o644)
 }
 

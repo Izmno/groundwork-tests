@@ -1,0 +1,182 @@
+name: Scenario run
+
+# One job per scenario: an agent writes the services from the spec, the checks
+# run without AI, an agent writes the report, and the job uploads one zip with
+# the generated code, the results, the logs and the report. Nothing a run
+# produces is committed. See RUNBOOK.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: Scenarios to run, comma-separated, or "all"
+        required: true
+        default: all
+        type: string
+      groundwork_ref:
+        description: groundwork branch, tag or commit to test
+        required: true
+        default: main
+        type: string
+      repeat:
+        description: GWT_REPEAT, how often each scenario check runs
+        required: true
+        default: "3"
+        type: string
+      model:
+        description: Model for the agent steps
+        required: true
+        default: claude-sonnet-5-5
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CLAUDE_CODE_VERSION: 2.1.333
+  ALL_SCENARIOS: parcel-desk,thumbnailer,ledger-relay,price-board,live-feed
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      scenarios: ${{ steps.plan.outputs.scenarios }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCENARIOS: ${{ inputs.scenarios }}
+          REF: ${{ inputs.groundwork_ref }}
+        run: |
+          list=$SCENARIOS
+          if [ "$list" = all ]; then list=$ALL_SCENARIOS; fi
+          json=$(python3 -c '
+          import json, os, sys
+          allowed = os.environ["ALL_SCENARIOS"].split(",")
+          picked = [s.strip() for s in sys.argv[1].split(",") if s.strip()]
+          bad = [s for s in picked if s not in allowed]
+          if bad or not picked:
+              sys.exit(f"unknown scenarios {bad}; choose from {allowed}")
+          print(json.dumps(picked))' "$list")
+          sha=$(gh api "repos/Izmno/groundwork/commits/$REF" --jq .sha)
+          echo "scenarios=$json" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Testing groundwork $REF = $sha on $json" >> "$GITHUB_STEP_SUMMARY"
+
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(needs.plan.outputs.scenarios) }}
+    env:
+      S: ${{ matrix.scenario }}
+      GROUNDWORK_SHA: ${{ needs.plan.outputs.sha }}
+      GWT_OUT: ${{ github.workspace }}/out/${{ matrix.scenario }}
+      GWT_REPEAT: ${{ inputs.repeat }}
+      AGENT: claude-code
+      AGENT_MODEL: ${{ inputs.model }}
+      AGENT_TOTAL_BUDGET_USD: "10"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Install Claude Code
+        run: npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+
+      - name: Prepare the runner
+        run: |
+          # Live Feed reconnects tens of thousands of sockets.
+          sudo sysctl -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="20000 65000"
+          mkdir -p "$GWT_OUT"
+
+      - name: Pin groundwork
+        working-directory: scenarios/${{ matrix.scenario }}
+        run: go get "github.com/Izmno/groundwork@$GROUNDWORK_SHA"
+
+      - name: Generate (agent)
+        id: generate
+        timeout-minutes: 120
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python3 scripts/agent.py generate "$S"
+
+      - name: Verify
+        id: verify
+        if: steps.generate.outcome == 'success'
+        continue-on-error: true
+        run: |
+          make down S="$S" || true
+          ./scripts/check-untouched.sh "$S"
+          make docs S="$S"
+
+      - name: Check
+        id: check
+        if: steps.verify.outcome == 'success'
+        timeout-minutes: 150
+        continue-on-error: true
+        env:
+          GWT_KEEP: "1"
+        run: make check S="$S"
+
+      - name: Save container logs
+        if: always() && steps.verify.outcome == 'success'
+        run: make logs S="$S"
+
+      - name: Stop the stack
+        if: always()
+        run: make down S="$S" || true
+
+      - name: Analyse (agent)
+        id: analyse
+        if: always() && steps.verify.outcome == 'success'
+        timeout-minutes: 30
+        continue-on-error: true
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python3 scripts/agent.py analyse "$S"
+          ./scripts/check-untouched.sh "$S"
+
+      - name: Summary
+        if: always()
+        run: python3 scripts/run-summary.py "$S" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package
+        id: package
+        if: always()
+        run: |
+          zip=$(make -s package S="$S")
+          echo "path=$zip" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$zip" .zip)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.package.outputs.path != ''
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.path }}
+          retention-days: 90
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Result
+        if: always()
+        env:
+          GENERATE: ${{ steps.generate.outcome }}
+          VERIFY: ${{ steps.verify.outcome }}
+          CHECK: ${{ steps.check.outcome }}
+          ANALYSE: ${{ steps.analyse.outcome }}
+        run: |
+          echo "generate=$GENERATE verify=$VERIFY check=$CHECK analyse=$ANALYSE"
+          # Failing checks are findings, so only a broken run fails the job.
+          [ "$GENERATE" = success ] && [ "$VERIFY" = success ] && [ "$ANALYSE" = success ]

@@ -9,7 +9,7 @@ Shared tooling for the groundwork-tests scenarios. Stdlib only, except for groun
 | `probe` | Poll `/readyz` every 250 ms and record status transitions with timestamps. |
 | `load` | Constant-rate HTTP load generator with per-status counts, transport error classes and latency percentiles. Also an SSE client fleet (`StartSSE`) that follows `retry:` hints, reconnects with `Last-Event-ID`, detects gaps and measures publish-to-client latency; `StartSSEProcs` splits a large fleet over several `cmd/sseload` processes. |
 | `logs` | Parse JSON log lines; find lifecycle messages, stack traces, crash dumps and leaked secrets. |
-| `report` | Collect check results and write `runs/<date>-<scenario>.md`. |
+| `report` | Collect check results and write `checks.md` and `results.json` to the run's output directory (`$GWT_OUT`, default `out/<scenario>/`). |
 | `common` | The common checks C1 to C13 (C1 to C12 from the Tests page, C13 added after the first canary run), run against any service that follows the contract below. |
 | `faults` | The service side of the contract: debug services and `/debug/` endpoints. |
 
@@ -25,7 +25,7 @@ Every service in every scenario must implement this, so the common checks can ru
   - `<PREFIX>_START_TIMEOUT` (default 0, no timeout, the groundwork default; C13 sets it)
   - `<PREFIX>_STOP_TIMEOUT` (default 15s, the groundwork default)
   - `<PREFIX>_DRAIN_DELAY`
-- At the top of `main`, `if faults.ConfigCommand[Config](os.Args, opts...) { return }` so `<binary> config markdown` and `<binary> config dotenv` print the docs. Commit their output as `cmd/<svc>/CONFIG.md` and `cmd/<svc>/.env.example` (`make docs S=<scenario>`).
+- At the top of `main`, `if faults.ConfigCommand[Config](os.Args, opts...) { return }` so `<binary> config markdown` and `<binary> config dotenv` print the docs. `make docs S=<scenario>` writes their output to `cmd/<svc>/CONFIG.md` and `cmd/<svc>/.env.example`. Like the rest of the generated code, they go into the run's zip, never into git.
 
 ### Logging
 
@@ -73,7 +73,7 @@ s.RunAll(t)            // C1 to C13 for every target
 
 Scenario checks (P1, T3, ...) are ordinary tests in the same package that call `rep.Add(report.Result{...})`. A failed expectation is a `report.Fail` result, not `t.Fatal`: the report is the output. Use `t.Fatal` only when the harness itself cannot run.
 
-Hand-written sections of the report come from files in the scenario directory: `VERDICT.md` (summary paragraph), `FINDINGS.md` (bugs, missing features, friction) and `LEDGER.md` (extra-code ledger).
+The harness writes `checks.md` and `results.json` to the run's output directory. The written part of a run's report (verdict, bugs, missing features, friction, extra-code ledger) is `report.md`, written by the Analyse step (see `RUNBOOK.md`). Nothing in the output directory is committed.
 
 ## Running in a sandboxed container
 

@@ -4,14 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
-    inputs:
-      scenario:
-        description: Scenario to run end to end (directory under scenarios/)
-        required: false
-        default: ""
 
 jobs:
+  no-run-output:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/check-no-run-output.sh
+
   vet:
     runs-on: ubuntu-latest
     steps:
@@ -21,19 +21,3 @@ jobs:
           go-version: "1.26"
       - run: make vet
       - run: make test
-
-  e2e:
-    if: github.event_name == 'workflow_dispatch' && inputs.scenario != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26"
-      - run: make check S=${{ inputs.scenario }}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: run-report
-          path: runs/
