@@ -24,9 +24,9 @@ on:
         default: "3"
         type: string
       model:
-        description: Model for the agent steps
+        description: OpenRouter model for the agent steps, such as anthropic/claude-sonnet-5.5 or anthropic/claude-opus-5.5
         required: true
-        default: claude-sonnet-5-5
+        default: anthropic/claude-sonnet-5.5
         type: string
 
 permissions:
@@ -80,6 +80,16 @@ jobs:
       AGENT: claude-code
       AGENT_MODEL: ${{ inputs.model }}
       AGENT_TOTAL_BUDGET_USD: "10"
+      # Claude Code talks to OpenRouter's Anthropic-compatible endpoint. The
+      # API key stays empty on purpose so it never falls back to Anthropic.
+      # Every model alias points at the chosen model, so background calls are
+      # billed at the same prices the budget guard uses.
+      ANTHROPIC_BASE_URL: https://openrouter.ai/api
+      ANTHROPIC_API_KEY: ""
+      ANTHROPIC_MODEL: ${{ inputs.model }}
+      ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ inputs.model }}
+      ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ inputs.model }}
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ inputs.model }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -108,7 +118,7 @@ jobs:
         timeout-minutes: 120
         continue-on-error: true
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
         run: python3 scripts/agent.py generate "$S"
 
       - name: Verify
@@ -143,7 +153,7 @@ jobs:
         timeout-minutes: 30
         continue-on-error: true
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           python3 scripts/agent.py analyse "$S"
           ./scripts/check-untouched.sh "$S"

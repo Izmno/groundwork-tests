@@ -17,13 +17,17 @@ Environment:
   AGENT_GENERATE_BUDGET_USD  limit for Generate (default 7)
   AGENT_ANALYSE_BUDGET_USD   limit for Analyse (default: whatever is left)
   AGENT_PRICES             "in,out,cache_write,cache_read" in USD per million
-                           tokens, for a model not in PRICES below
+                           tokens; overrides the lookup below
   GWT_OUT                  the run's output directory (default out/<scenario>)
   GROUNDWORK_SHA           groundwork commit under test (default: from go.mod)
 
 Claude Code itself reads ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN and
 ANTHROPIC_BASE_URL from the environment, so pointing it at another
 Anthropic-compatible gateway needs no change here beyond prices.
+
+Prices: AGENT_PRICES if set; else, when ANTHROPIC_BASE_URL is OpenRouter,
+the model's current prices from OpenRouter's model list (any model slug
+works); else PRICES below.
 
 Outputs, in the output directory:
 
@@ -42,6 +46,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 
 # USD per million tokens: input, output, cache write (5 min), cache read.
 PRICES = {
@@ -103,12 +108,41 @@ def prompt_for(root, step, values):
     return prompt
 
 
+OPENROUTER_MODELS = "https://openrouter.ai/api/v1/models"
+
+
+def openrouter_prices(model):
+    """The model's prices from OpenRouter, in USD per million tokens.
+
+    OpenRouter gives prices per token as strings. A model without cache
+    prices is charged as if a cache write costs 1.25x input and a read 0.1x,
+    Anthropic's ratios, so the estimate errs on the high side for writes.
+    """
+    with urllib.request.urlopen(OPENROUTER_MODELS, timeout=30) as resp:
+        models = json.load(resp)["data"]
+    for m in models:
+        if m.get("id") == model:
+            p = m.get("pricing") or {}
+            per_m = lambda key: float(p[key]) * 1e6 if p.get(key) not in (None, "") else None
+            p_in, p_out = per_m("prompt"), per_m("completion")
+            if p_in is None or p_out is None:
+                raise SystemExit(f"OpenRouter lists no prices for {model}")
+            p_cw = per_m("input_cache_write")
+            p_cr = per_m("input_cache_read")
+            return (p_in, p_out,
+                    p_cw if p_cw is not None else p_in * 1.25,
+                    p_cr if p_cr is not None else p_in * 0.1)
+    raise SystemExit(f"OpenRouter has no model {model!r}; use a slug from https://openrouter.ai/models")
+
+
 def prices_for(model):
     if env("AGENT_PRICES"):
         parts = [float(p) for p in env("AGENT_PRICES").split(",")]
         if len(parts) != 4:
             raise SystemExit("AGENT_PRICES needs 4 values: in,out,cache_write,cache_read")
         return tuple(parts)
+    if "openrouter.ai" in env("ANTHROPIC_BASE_URL"):
+        return openrouter_prices(model)
     if model in PRICES:
         return PRICES[model]
     raise SystemExit(f"no prices for model {model}: set AGENT_PRICES, or the budget cannot be enforced")
@@ -234,7 +268,9 @@ def main():
     prices = prices_for(model)
     total, budget = step_budget(step, cost)
 
-    entry = {"agent": agent, "model": model, "budget_usd": round(budget, 2)}
+    entry = {"agent": agent, "model": model, "budget_usd": round(budget, 2),
+             "prices_usd_per_mtok": dict(zip(("in", "out", "cache_write", "cache_read"),
+                                             (round(x, 4) for x in prices)))}
     if budget < 0.25:
         print(f"{step}: only ${budget:.2f} of the ${total:.2f} budget left, not starting", file=sys.stderr)
         entry.update(cost_usd=0.0, stopped_by_budget=True, ok=False)
