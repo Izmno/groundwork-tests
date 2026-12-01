@@ -152,10 +152,13 @@ def estimate(usage_by_message, prices):
     p_in, p_out, p_cw, p_cr = prices
     total = 0.0
     for u in usage_by_message.values():
-        total += (u.get("input_tokens", 0) * p_in
-                  + u.get("output_tokens", 0) * p_out
-                  + u.get("cache_creation_input_tokens", 0) * p_cw
-                  + u.get("cache_read_input_tokens", 0) * p_cr) / 1e6
+        # Gateways can send a token field as null (OpenRouter does for cache
+        # fields on models without caching), so treat null as 0.
+        n = lambda key: u.get(key) or 0
+        total += (n("input_tokens") * p_in
+                  + n("output_tokens") * p_out
+                  + n("cache_creation_input_tokens") * p_cw
+                  + n("cache_read_input_tokens") * p_cr) / 1e6
     return total
 
 
