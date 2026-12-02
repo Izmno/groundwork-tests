@@ -29,6 +29,14 @@ Prices: AGENT_PRICES if set; else, when ANTHROPIC_BASE_URL is OpenRouter,
 the model's current prices from OpenRouter's model list (any model slug
 works); else PRICES below.
 
+Cost: the wrapper's own estimate from the token usage in the transcript and
+those prices. Claude Code's own cost (total_cost_usd, --max-budget-usd) is
+used only for a model in PRICES on the Anthropic API: for any other model,
+such as an OpenRouter slug, Claude Code doesn't know the model and prices it
+at its own fallback rates, which overstated a GLM run about 8x (issue #13).
+With OpenRouter, the step also records how much the key's usage grew, as a
+check on the estimate; parallel jobs on the same key all count in it.
+
 Outputs, in the output directory:
 
   agent/<step>.jsonl       the agent's full transcript (stream-json)
@@ -109,6 +117,30 @@ def prompt_for(root, step, values):
 
 
 OPENROUTER_MODELS = "https://openrouter.ai/api/v1/models"
+OPENROUTER_KEY = "https://openrouter.ai/api/v1/key"
+
+
+def on_openrouter():
+    return "openrouter.ai" in env("ANTHROPIC_BASE_URL")
+
+
+def claude_code_prices(model):
+    """Whether Claude Code's own cost figures can be trusted for this model."""
+    return model in PRICES and not on_openrouter() and not env("AGENT_PRICES")
+
+
+def openrouter_key_usage():
+    """Total USD the OpenRouter key has spent so far, or None if unknown."""
+    token = env("ANTHROPIC_AUTH_TOKEN")
+    if not on_openrouter() or not token:
+        return None
+    req = urllib.request.Request(OPENROUTER_KEY, headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return float(json.load(resp)["data"]["usage"])
+    except Exception as e:  # a check only: never fail a step over it
+        print(f"could not read OpenRouter key usage: {e}", file=sys.stderr)
+        return None
 
 
 def openrouter_prices(model):
@@ -185,14 +217,17 @@ def step_budget(step, cost):
 def run_claude_code(root, step, prompt, model, budget, prices, transcript):
     """Run Claude Code headless and stop it at the budget.
 
-    Two guards: Claude Code's own --max-budget-usd, and a running estimate
-    from the token usage in the transcript that stops the process if it
-    passes the budget anyway. Returns (cost_usd, usage, stopped_by_budget, ok).
+    The guard is a running estimate from the token usage in the transcript
+    that stops the process when it passes the budget. For a model Claude
+    Code can price (see claude_code_prices), its own --max-budget-usd is a
+    second guard and its total_cost_usd a floor on the cost. Returns
+    (cost_usd, usage, stopped_by_budget, ok, claude_code_cost_usd).
     """
+    trust_cc = claude_code_prices(model)
     cmd = [
         "claude", "-p", prompt,
         "--model", model,
-        "--max-budget-usd", f"{budget:.2f}",
+        *(["--max-budget-usd", f"{budget:.2f}"] if trust_cc else []),
         "--output-format", "stream-json", "--verbose",
         "--permission-mode", "acceptEdits",
         "--no-session-persistence",
@@ -235,9 +270,12 @@ def run_claude_code(root, step, prompt, model, budget, prices, transcript):
 
     est = estimate(usage_by_message, prices)
     cost = est
+    cc_cost = None
     ok = code == 0 and not stopped
     if result:
-        cost = max(float(result.get("total_cost_usd") or 0), est)
+        cc_cost = float(result.get("total_cost_usd") or 0)
+        if trust_cc:
+            cost = max(cc_cost, est)
         subtype = str(result.get("subtype", ""))
         if "budget" in subtype:
             stopped = True
@@ -250,7 +288,7 @@ def run_claude_code(root, step, prompt, model, budget, prices, transcript):
         for k, v in u.items():
             if isinstance(v, int):
                 totals[k] = totals.get(k, 0) + v
-    return cost, totals, stopped, ok and not stopped
+    return cost, totals, stopped, ok and not stopped, cc_cost
 
 
 def main():
@@ -286,10 +324,21 @@ def main():
             "BUDGET_USD": f"{budget:.2f}",
         })
         started = time.time()
-        spent, usage, stopped, ok = run_claude_code(
+        key_before = openrouter_key_usage()
+        spent, usage, stopped, ok, cc_cost = run_claude_code(
             root, step, prompt, model, budget, prices, out / "agent" / f"{step}.jsonl")
         entry.update(cost_usd=round(spent, 4), usage=usage, stopped_by_budget=stopped,
                      ok=ok, minutes=round((time.time() - started) / 60, 1))
+        if cc_cost is not None:
+            entry["claude_code_cost_usd"] = round(cc_cost, 4)
+            entry["claude_code_cost_used"] = claude_code_prices(model)
+        if key_before is not None:
+            time.sleep(10)  # OpenRouter books the last requests with a short delay
+            key_after = openrouter_key_usage()
+            if key_after is not None:
+                entry["openrouter_key_usage_delta_usd"] = round(key_after - key_before, 4)
+                print(f"{step}: OpenRouter key usage grew ${key_after - key_before:.2f} "
+                      f"(estimate ${spent:.2f}; includes parallel jobs on the same key)")
         code = EXIT_BUDGET if stopped else (0 if ok else 1)
 
     cost["steps"][step] = entry
