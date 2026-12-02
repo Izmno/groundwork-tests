@@ -60,7 +60,7 @@ Register the admin server **first** so it stops last and readiness stays observa
 - Every backing piece is reached through Toxiproxy (`toxiproxy.json` mounted into the `toxiproxy` service, API on a published port).
 - `stop_grace_period: 30s` on every service; no `init: true` (the binary is PID 1, as in Kubernetes).
 - Secrets come from files via `<NAME>_FILE`.
-- Images use `harness/images/service.Dockerfile` with the binary built on the host (`make build S=<scenario>`). Third-party images come from `mirror.gcr.io` where possible.
+- Service images use the inline Dockerfile at the top of each scenario's `docker-compose.yml` (`x-service-dockerfile`), with the binary built on the host (`make build S=<scenario>`). It is inline because Compose builds through Buildx Bake, which refuses to read a Dockerfile outside the build context. Third-party images come from `mirror.gcr.io` where possible.
 
 See `scenarios/canary` for a minimal service that follows all of this.
 

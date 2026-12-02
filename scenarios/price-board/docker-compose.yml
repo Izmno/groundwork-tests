@@ -3,10 +3,20 @@
 # Build binaries first with `make build S=price-board`.
 name: gwt-price-board
 
+# Image for a Go binary built on the host (CGO_ENABLED=0); BIN is its path in
+# the scenario directory. Inline on purpose: Compose builds through Buildx
+# Bake, which refuses to read a Dockerfile outside the build context.
+x-service-dockerfile: &service-dockerfile |
+  FROM mirror.gcr.io/library/alpine:3.20
+  ARG BIN
+  COPY $${BIN} /app
+  # No init process on purpose: the binary is PID 1, as in Kubernetes.
+  ENTRYPOINT ["/app"]
+
 x-price-board: &price-board
   build:
     context: .
-    dockerfile: ../../harness/images/service.Dockerfile
+    dockerfile_inline: *service-dockerfile
     args: {BIN: bin/price-board}
   volumes: ["./secrets:/run/secrets:ro"]
   stop_grace_period: 30s
@@ -34,7 +44,7 @@ services:
   partner-fake:
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/partner-fake}
     environment:
       PARTNER_KEYS_FILE: /run/secrets/partner_accepted_keys
@@ -48,7 +58,7 @@ services:
   toxiproxy:
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/toxiproxy-server}
     command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
     volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
