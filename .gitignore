@@ -43,3 +43,4 @@ scenarios/*/internal/
 !scenarios/price-board/cmd/
 scenarios/price-board/cmd/*
 !scenarios/price-board/cmd/partner-fake/
+__pycache__/
