@@ -5,6 +5,16 @@
 # `make build S=ledger-relay`.
 name: gwt-ledger-relay
 
+# Image for a Go binary built on the host (CGO_ENABLED=0); BIN is its path in
+# the scenario directory. Inline on purpose: Compose builds through Buildx
+# Bake, which refuses to read a Dockerfile outside the build context.
+x-service-dockerfile: &service-dockerfile |
+  FROM mirror.gcr.io/library/alpine:3.20
+  ARG BIN
+  COPY $${BIN} /app
+  # No init process on purpose: the binary is PID 1, as in Kubernetes.
+  ENTRYPOINT ["/app"]
+
 x-service: &service
   stop_grace_period: 30s
   depends_on:
@@ -33,7 +43,7 @@ services:
   toxiproxy:
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/toxiproxy-server}
     command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
     volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
@@ -44,7 +54,7 @@ services:
     <<: *service
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/ledger-api}
     environment:
       LEDGER_DB_DSN_FILE: /run/secrets/ledger_dsn
@@ -56,7 +66,7 @@ services:
     <<: *service
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/ledger-relay}
     environment:
       RELAY_DB_DSN_FILE: /run/secrets/ledger_dsn
@@ -76,7 +86,7 @@ services:
     <<: *service
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/totals-consumer}
     environment:
       TOTALS_DB_DSN_FILE: /run/secrets/totals_dsn
@@ -93,7 +103,7 @@ services:
     profiles: [combined]
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/ledger-combined}
     environment:
       LEDGER_DB_DSN_FILE: /run/secrets/ledger_dsn

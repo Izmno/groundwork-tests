@@ -6,10 +6,20 @@
 # checks run against one worker, the T checks start the other two.
 name: gwt-thumbnailer
 
+# Image for a Go binary built on the host (CGO_ENABLED=0); BIN is its path in
+# the scenario directory. Inline on purpose: Compose builds through Buildx
+# Bake, which refuses to read a Dockerfile outside the build context.
+x-service-dockerfile: &service-dockerfile |
+  FROM mirror.gcr.io/library/alpine:3.20
+  ARG BIN
+  COPY $${BIN} /app
+  # No init process on purpose: the binary is PID 1, as in Kubernetes.
+  ENTRYPOINT ["/app"]
+
 x-worker: &worker
   build:
     context: .
-    dockerfile: ../../harness/images/service.Dockerfile
+    dockerfile_inline: *service-dockerfile
     args: {BIN: bin/thumb-worker}
   environment: &worker-env
     NATS_URL: nats://toxiproxy:14222
@@ -44,7 +54,7 @@ services:
   minio:
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/minio}
     command: ["server", "/data", "--address", ":9000"]
     environment:
@@ -58,7 +68,7 @@ services:
   toxiproxy:
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/toxiproxy-server}
     command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
     volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
@@ -68,7 +78,7 @@ services:
   upload-api:
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/upload-api}
     environment:
       NATS_URL: nats://toxiproxy:14222

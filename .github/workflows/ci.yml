@@ -21,3 +21,16 @@ jobs:
           go-version: "1.26"
       - run: make vet
       - run: make test
+
+  # Builds the canary's images the way the scenario run does, so a Compose or
+  # Buildx change on the runner breaks here and not in a paid scenario run.
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - run: make build S=canary
+      - run: docker compose build
+        working-directory: scenarios/canary

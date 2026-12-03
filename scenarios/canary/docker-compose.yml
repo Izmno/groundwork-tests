@@ -2,6 +2,16 @@
 # behind Toxiproxy. Build binaries first with `make build S=canary`.
 name: gwt-canary
 
+# Image for a Go binary built on the host (CGO_ENABLED=0); BIN is its path in
+# the scenario directory. Inline on purpose: Compose builds through Buildx
+# Bake, which refuses to read a Dockerfile outside the build context.
+x-service-dockerfile: &service-dockerfile |
+  FROM mirror.gcr.io/library/alpine:3.20
+  ARG BIN
+  COPY $${BIN} /app
+  # No init process on purpose: the binary is PID 1, as in Kubernetes.
+  ENTRYPOINT ["/app"]
+
 services:
   redis:
     image: mirror.gcr.io/library/redis:7-alpine
@@ -9,7 +19,7 @@ services:
   toxiproxy:
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/toxiproxy-server}
     command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
     volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
@@ -19,7 +29,7 @@ services:
   canary:
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/canary}
     environment:
       CANARY_REDIS_ADDR: toxiproxy:16379

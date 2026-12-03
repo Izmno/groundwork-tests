@@ -7,6 +7,16 @@
 # docker-proxy (one process, capped at 20,000 open files in the sandbox).
 name: gwt-live-feed
 
+# Image for a Go binary built on the host (CGO_ENABLED=0); BIN is its path in
+# the scenario directory. Inline on purpose: Compose builds through Buildx
+# Bake, which refuses to read a Dockerfile outside the build context.
+x-service-dockerfile: &service-dockerfile |
+  FROM mirror.gcr.io/library/alpine:3.20
+  ARG BIN
+  COPY $${BIN} /app
+  # No init process on purpose: the binary is PID 1, as in Kubernetes.
+  ENTRYPOINT ["/app"]
+
 networks:
   feed:
     ipam:
@@ -15,7 +25,7 @@ networks:
 x-gateway: &gateway
   build:
     context: .
-    dockerfile: ../../harness/images/service.Dockerfile
+    dockerfile_inline: *service-dockerfile
     args: {BIN: bin/feed-gateway}
   stop_grace_period: 30s
   depends_on: [toxiproxy]
@@ -45,7 +55,7 @@ services:
   toxiproxy:
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/toxiproxy-server}
     command: ["-host", "0.0.0.0", "-config", "/toxiproxy.json"]
     volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
@@ -58,7 +68,7 @@ services:
   publisher:
     build:
       context: .
-      dockerfile: ../../harness/images/service.Dockerfile
+      dockerfile_inline: *service-dockerfile
       args: {BIN: bin/feed-publisher}
     environment:
       PUBLISHER_DATABASE_URL_FILE: /run/secrets/database_url
